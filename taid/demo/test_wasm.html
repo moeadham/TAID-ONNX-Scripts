@@ -1,0 +1,47 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>wasm load test</title></head>
+<body>
+  <pre id="status">starting...</pre>
+  <pre id="out"></pre>
+  <script type="module">
+    import { AutoTokenizer, AutoModelForCausalLM, TextStreamer, env }
+      from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.6/+esm";
+
+    env.allowLocalModels = false;
+    const status = document.getElementById('status');
+    const out = document.getElementById('out');
+    const log = m => { status.textContent = m; console.log(m); };
+
+    try {
+      log('loading tokenizer...');
+      const tok = await AutoTokenizer.from_pretrained('moeadham/TAID-LLM-1.5B-ONNX');
+      log('loading model (dtype=q4, device=wasm)...');
+      const model = await AutoModelForCausalLM.from_pretrained(
+        'moeadham/TAID-LLM-1.5B-ONNX',
+        {
+          dtype: 'q4',
+          device: 'wasm',
+          progress_callback: p => {
+            if (p.status === 'progress' && p.file && p.progress !== undefined) {
+              status.textContent = `Downloading ${p.file}: ${p.progress.toFixed(1)}%`;
+            }
+          },
+        }
+      );
+      log('model ready, running 1 step...');
+      const messages = [{ role: 'user', content: 'Respond with pong' }];
+      const inputs = tok.apply_chat_template(messages, {
+        add_generation_prompt: true, return_tensors: 'pt', return_dict: true,
+      });
+      const streamer = new TextStreamer(tok, {
+        skip_prompt: true, skip_special_tokens: true,
+        callback_function: (t) => { out.textContent += t; },
+      });
+      await model.generate({ ...inputs, max_new_tokens: 8, do_sample: false, streamer });
+      log('TEST_OK');
+    } catch (e) {
+      log('TEST_FAIL: ' + (e.message || e));
+      console.error(e);
+    }
+  </script>
+</body></html>

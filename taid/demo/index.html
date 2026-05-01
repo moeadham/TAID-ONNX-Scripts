@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>TAID-LLM-1.5B in the browser (WebGPU)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #0d1117; color: #e6edf3;
+      max-width: 760px; margin: 2rem auto; padding: 1rem;
+      line-height: 1.5;
+    }
+    h1 { font-size: 1.2rem; margin: 0 0 1rem; }
+    .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+    label { font-size: 0.85rem; color: #8b949e; }
+    input, select, button, textarea {
+      background: #161b22; color: inherit; border: 1px solid #30363d;
+      border-radius: 6px; padding: 0.4rem 0.6rem; font: inherit;
+    }
+    input[type=text], textarea { flex: 1; min-width: 240px; }
+    button { cursor: pointer; background: #238636; border-color: #2ea043; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .banner {
+      background: #1f2a44; border: 1px solid #2f4378; padding: 0.6rem 0.8rem;
+      border-radius: 6px; font-size: 0.85rem; margin-bottom: 1rem;
+    }
+    .panel {
+      background: #161b22; border: 1px solid #30363d; border-radius: 6px;
+      padding: 0.8rem; min-height: 4rem; white-space: pre-wrap;
+      font-size: 0.95rem;
+    }
+    #status { font-size: 0.8rem; color: #8b949e; min-height: 1.2em; }
+    .muted { color: #6e7681; font-size: 0.8rem; }
+    progress { width: 100%; }
+  </style>
+</head>
+<body>
+  <h1>TAID-LLM-1.5B (ONNX, q4) — running locally via transformers.js + WebGPU</h1>
+
+  <div class="banner">
+    Open this page over <code>http://localhost</code> (e.g. <code>python3 -m http.server</code>) — WebGPU
+    requires a secure context, so opening via <code>file://</code> will fail.
+    First run downloads ~1.9&nbsp;GB of model weights into the browser cache; subsequent runs are instant.
+  </div>
+
+  <div class="row">
+    <label for="model">Model</label>
+    <input id="model" type="text" value="moeadham/TAID-LLM-1.5B-ONNX" />
+  </div>
+  <div class="row">
+    <label for="dtype">dtype</label>
+    <select id="dtype">
+      <option value="q4" selected>q4 (1.9 GB)</option>
+    </select>
+    <label for="maxtok">max_new_tokens</label>
+    <input id="maxtok" type="number" value="128" min="1" max="4096" style="width: 6rem" />
+    <button id="load">Load model</button>
+  </div>
+  <div class="row" style="align-items: flex-start;">
+    <label for="system" style="padding-top: 0.4rem;">System</label>
+    <textarea id="system" rows="2" placeholder="(optional, leave empty for default 'You are a helpful assistant.')" style="flex: 1; min-width: 240px; resize: vertical; font: inherit;"></textarea>
+  </div>
+  <div class="row" style="align-items: flex-start;">
+    <label for="prompt" style="padding-top: 0.4rem;">Prompt</label>
+    <textarea id="prompt" rows="6" style="flex: 1; min-width: 240px; resize: vertical; font: inherit;">Respond with pong</textarea>
+    <button id="run" disabled>Run</button>
+  </div>
+
+  <div id="status"></div>
+  <progress id="progress" value="0" max="100" hidden></progress>
+
+  <h2 style="font-size:1rem; margin-top:1.2rem;">Output</h2>
+  <div id="out" class="panel"></div>
+
+  <p class="muted">
+    Source model: <a href="https://huggingface.co/SakanaAI/TAID-LLM-1.5B" style="color:#58a6ff">SakanaAI/TAID-LLM-1.5B</a>.
+    ONNX weights: <a id="repolink" href="https://huggingface.co/moeadham/TAID-LLM-1.5B-ONNX" style="color:#58a6ff">moeadham/TAID-LLM-1.5B-ONNX</a>.
+  </p>
+
+  <script type="module">
+    import { AutoTokenizer, AutoModelForCausalLM, TextStreamer, env }
+      from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.6/+esm";
+
+    // Allow remote model loading (default) and disable local model lookup
+    env.allowLocalModels = false;
+
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $("status");
+    const progressEl = $("progress");
+    const outEl = $("out");
+    const loadBtn = $("load");
+    const runBtn = $("run");
+    const repoLink = $("repolink");
+
+    if (!("gpu" in navigator)) {
+      statusEl.textContent =
+        "WebGPU is not available in this browser. Try Chrome 113+ on a desktop with a recent GPU, " +
+        "or enable chrome://flags/#enable-unsafe-webgpu.";
+    }
+
+    let tokenizer = null;
+    let model = null;
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function progressCallback(p) {
+      // p shape: { status, name, file, progress, loaded, total }
+      if (p.status === "progress" && p.file) {
+        const pct = p.progress ? p.progress.toFixed(1) : "0.0";
+        progressEl.hidden = false;
+        progressEl.value = parseFloat(pct);
+        const mb = p.loaded ? (p.loaded / 1e6).toFixed(0) : "?";
+        const tot = p.total ? (p.total / 1e6).toFixed(0) : "?";
+        setStatus(`Downloading ${p.file}: ${pct}% (${mb}/${tot} MB)`);
+      } else if (p.status === "ready") {
+        progressEl.hidden = true;
+        setStatus("Model ready.");
+      } else if (p.status) {
+        setStatus(`${p.status}${p.file ? `: ${p.file}` : ""}`);
+      }
+    }
+
+    async function loadModel() {
+      const modelId = $("model").value.trim();
+      const dtype = $("dtype").value;
+      repoLink.href = `https://huggingface.co/${modelId}`;
+      repoLink.textContent = modelId;
+      loadBtn.disabled = true;
+      runBtn.disabled = true;
+      setStatus(`Loading ${modelId} (dtype=${dtype}, device=webgpu)...`);
+
+      try {
+        tokenizer = await AutoTokenizer.from_pretrained(modelId, {
+          progress_callback: progressCallback,
+        });
+        model = await AutoModelForCausalLM.from_pretrained(modelId, {
+          dtype,
+          device: "webgpu",
+          progress_callback: progressCallback,
+        });
+        setStatus("Model loaded. Ready to run.");
+        runBtn.disabled = false;
+      } catch (err) {
+        console.error(err);
+        // Expose full error info — ORT-Web sometimes throws bare numbers (emscripten ptrs).
+        const msg = err?.message ?? String(err);
+        const stack = err?.stack ?? '';
+        const detail = `Load failed: ${msg}\n\nname=${err?.name ?? '(none)'}\ntype=${typeof err}\n\nstack:\n${stack}`;
+        setStatus(detail);
+        outEl.textContent = detail;
+        loadBtn.disabled = false;
+      } finally {
+        loadBtn.disabled = false;
+      }
+    }
+
+    async function run() {
+      if (!model || !tokenizer) {
+        setStatus("Load the model first.");
+        return;
+      }
+      runBtn.disabled = true;
+      outEl.textContent = "";
+      const prompt = $("prompt").value;
+      const maxNew = parseInt($("maxtok").value, 10) || 32;
+
+      const systemContent = $("system").value.trim();
+      const messages = systemContent
+        ? [{ role: "system", content: systemContent }, { role: "user", content: prompt }]
+        : [{ role: "user", content: prompt }];
+      const inputs = tokenizer.apply_chat_template(messages, {
+        add_generation_prompt: true,
+        return_tensors: "pt",
+        return_dict: true,
+      });
+
+      const streamer = new TextStreamer(tokenizer, {
+        skip_prompt: true,
+        skip_special_tokens: true,
+        callback_function: (t) => { outEl.textContent += t; },
+      });
+
+      const t0 = performance.now();
+      let nTokens = 0;
+      try {
+        const out = await model.generate({
+          ...inputs,
+          max_new_tokens: maxNew,
+          do_sample: false,
+          streamer,
+        });
+        const totalLen = (out.dims && out.dims[1]) ?? 0;
+        const promptLen = inputs.input_ids.dims?.[1] ?? 0;
+        nTokens = Math.max(0, totalLen - promptLen);
+      } catch (err) {
+        console.error(err);
+        outEl.textContent += `\n[error: ${err.message ?? err}]`;
+      }
+      const dt = (performance.now() - t0) / 1000;
+      setStatus(
+        `Generated ${nTokens} tokens in ${dt.toFixed(2)}s (${(nTokens / dt).toFixed(1)} tok/s).`,
+      );
+      runBtn.disabled = false;
+    }
+
+    loadBtn.addEventListener("click", loadModel);
+    runBtn.addEventListener("click", run);
+  </script>
+</body>
+</html>

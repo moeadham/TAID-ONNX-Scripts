@@ -1,0 +1,36 @@
+# venvs / interpreters / package managers
+.venv/
+.deno/
+.nvm/
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+
+# package / build caches
+.pip-cache/
+.uv-cache/
+.torch/
+.xdg-cache/
+.hf/
+.tmp/
+
+# claude code state
+.claude/
+
+# logs
+logs/
+*.log
+
+# build outputs (each pipeline writes here)
+output/
+**/output/
+taid/output_TAID-LLM-1.5B/
+
+# secrets / env (see env.sh)
+.env
+*.env
+
+# container-fix detritus
+.nvidia-gl/
+*.deb
